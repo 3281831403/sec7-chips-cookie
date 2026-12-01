@@ -90,23 +90,34 @@ def parse_set_cookie(raw):
         if not part:
             continue
         attr, sep2, val = part.partition("=")
-        attr = attr.strip()
+        attr = attr.strip().lower()
         if not attr:
             raise ValueError("invalid cookie")
-        if attr not in COOKIE_ATTRS:
+        if attr in seen:
+            warnings.append("duplicate:" + attr)
             continue
         seen[attr] = val.strip() if sep2 else ""
+        if attr not in COOKIE_ATTRS:
+            warnings.append("unknown:" + attr)
     same_site = "lax"
     if "samesite" in seen:
         text = seen["samesite"].lower()
-        same_site = text
+        if text in SAME_SITE:
+            same_site = text
+        else:
+            warnings.append("samesite-invalid")
     max_age = None
     if "max-age" in seen:
         text = seen["max-age"]
-        if text.startswith("-") and text[1:].isascii() and text[1:].isdigit():
-            max_age = -int(text[1:])
-        elif text.isascii() and text.isdigit():
+        if text.isascii() and text.isdigit():
             max_age = int(text)
+        elif (
+            len(text) > 1
+            and text[0] == "-"
+            and text[1:].isascii()
+            and text[1:].isdigit()
+        ):
+            max_age = -int(text[1:])
         else:
             warnings.append("max-age-invalid")
     path = (seen.get("path") or DEFAULT_PATH).strip() or DEFAULT_PATH
@@ -130,7 +141,9 @@ def partition_key(top_site, ancestors=()):
     top = _norm_origin(top_site)
     chain = []
     for item in ancestors or ():
-        chain.append(str(item).strip())
+        origin = _norm_origin(str(item).strip())
+        if origin not in chain:
+            chain.append(origin)
     return top + "|" + ",".join(chain)
 
 
@@ -165,19 +178,24 @@ def store(state, cookie, key, now):
     if not isinstance(now, int) or isinstance(now, bool):
         raise ValueError("invalid time")
     parsed = parse_set_cookie(cookie) if isinstance(cookie, str) else dict(cookie)
-    if parsed["partitioned"] and parsed["same_site"] != "none":
-        return {"state": _copy(state), "codes": ["partition-requires-none"]}
+    if parsed["partitioned"]:
+        if not parsed["secure"]:
+            return {"state": _copy(state), "codes": ["partition-requires-secure"]}
+        if parsed["same_site"] != "none":
+            return {"state": _copy(state), "codes": ["partition-requires-none"]}
     lifetime = SESSION_TTL if parsed["max_age"] is None else parsed["max_age"]
     if lifetime <= 0:
         return {"state": _copy(state), "codes": ["already-expired"]}
-    jar = state["partitions"].get(key, [])
-    others = [row for row in jar if row["name"] != parsed["name"]]
-    if len(others) > MAX_PER_PARTITION:
-        return {"state": _copy(state), "codes": ["quota-exceeded"]}
     fresh = dict(parsed)
     fresh["expires_at"] = now + lifetime
     new = _copy(state)
     bucket = new["partitions"].setdefault(key, [])
+    for index, row in enumerate(bucket):
+        if row["name"] == fresh["name"]:
+            bucket[index] = fresh
+            return {"state": new, "codes": []}
+    if len(bucket) >= MAX_PER_PARTITION:
+        return {"state": _copy(state), "codes": ["quota-exceeded"]}
     bucket.append(fresh)
     return {"state": new, "codes": []}
 
@@ -187,13 +205,12 @@ def read(state, key, name, now):
     _check_state(state)
     if not isinstance(now, int) or isinstance(now, bool):
         raise ValueError("invalid time")
-    for bucket in state["partitions"].values():
-        for row in bucket:
-            if row["name"] != name:
-                continue
-            if _is_stale(row["expires_at"], now):
-                return {"value": None, "codes": ["not-found"]}
-            return {"value": row["value"], "codes": []}
+    for row in state["partitions"].get(key, ()):
+        if row["name"] != name:
+            continue
+        if _is_stale(row["expires_at"], now):
+            return {"value": None, "codes": ["not-found"]}
+        return {"value": row["value"], "codes": []}
     return {"value": None, "codes": ["not-found"]}
 
 
@@ -207,7 +224,7 @@ def evict(state, now):
     for key in sorted(new["partitions"]):
         kept = []
         for row in new["partitions"][key]:
-            if row["expires_at"] <= now:
+            if _is_stale(row["expires_at"], now):
                 removed.append(key + "|" + row["name"])
             else:
                 kept.append(row)
